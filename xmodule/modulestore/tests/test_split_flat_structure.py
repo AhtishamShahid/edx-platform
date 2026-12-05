@@ -149,10 +149,12 @@ class TestFlatStructureFormat(TestCase):
     def test_writing_turns_it_into_a_dict(self):
         blocks = round_trip(self.structure)["blocks"]
         read = blocks[self.structure["root"]]
-        assert blocks.tidy
+        assert blocks.has_parent_index
+        assert blocks.has_type_index
         new_key = BlockKey("html", "new")
         blocks[new_key] = BlockData(block_type="html", fields={})
-        assert not blocks.tidy
+        assert not blocks.has_parent_index
+        assert not blocks.has_type_index
         assert blocks[self.structure["root"]] is read
         assert new_key in blocks
         del blocks[BlockKey("html", "orphan")]
@@ -185,31 +187,66 @@ class TestFlatStructureFormat(TestCase):
 
     def test_table_lookups_match_a_walk_over_every_block(self):
         blocks = round_trip(self.structure)["blocks"]
-        assert blocks.tidy
-        expected = plain_parents(self.blocks)
-        for key in self.blocks:
-            assert blocks.parent_of(key) == (expected[key][0] if key in expected else None)
-        assert blocks.parent_of(BlockKey("vertical", "missing")) is None
-        assert dict(blocks.parents_mapping()) == dict(expected)
+        assert blocks.has_parent_index
+        assert blocks.has_type_index
+        self.assert_parent_lookups_match_a_walk(blocks)
         for block_type in ("course", "chapter", "sequential", "vertical", "html", "problem", "video", "missing"):
             assert blocks.keys_of_type(block_type) == [key for key in self.blocks if key.type == block_type]
 
-    @ddt.data("dangling child", "two parents", "listed twice", "child as a list", "type mismatch")
+    def assert_parent_lookups_match_a_walk(self, blocks):
+        """The table's parent lookups give what split computes from a walk over every block."""
+        expected = plain_parents(self.blocks)
+        for key in self.blocks:
+            walked = [parent for parent, block in self.blocks.items() if key in block.fields.get("children", [])]
+            assert blocks.parents_of(key) == walked
+            assert blocks.last_parent_of(key) == (expected[key][-1] if key in expected else None)
+        assert blocks.parents_of(BlockKey("vertical", "missing")) == []
+        assert blocks.last_parent_of(BlockKey("vertical", "missing")) is None
+        assert dict(blocks.parents_mapping()) == dict(expected)
+
+    @ddt.data(
+        "two parents", "a shared subtree", "three parents", "listed twice", "a parent that is an orphan",
+        "a later block is the first parent",
+    )
+    def test_dags_keep_their_table_lookups(self, case):
+        unit = self.blocks[BlockKey("vertical", "c0s0u0")]
+        children = unit.fields["children"]
+        if case == "two parents":
+            self.blocks[BlockKey("vertical", "c0s0u1")].fields["children"].append(children[0])
+        elif case == "a shared subtree":
+            self.blocks[BlockKey("sequential", "c2s2")].fields["children"].insert(0, BlockKey("vertical", "c0s0u0"))
+        elif case == "three parents":
+            for other in ("c0s0u1", "c1s1u1", "c2s2u3"):
+                self.blocks[BlockKey("vertical", other)].fields["children"].append(children[0])
+        elif case == "listed twice":
+            children.append(children[0])
+            self.blocks[BlockKey("vertical", "c1s1u1")].fields["children"][:0] = [children[0], children[0]]
+        elif case == "a parent that is an orphan":
+            self.blocks[BlockKey("html", "orphan")].fields["children"] = [children[0], BlockKey("vertical", "c1s1u1")]
+        else:
+            # c2s2u3 comes after c0s0u0 in the dict, and lists its child first
+            self.blocks[BlockKey("vertical", "c2s2u3")].fields["children"].insert(0, children[-1])
+        loaded = round_trip(self.structure)
+        assert loaded["blocks"].has_parent_index
+        assert loaded["blocks"].has_type_index
+        for key, block in self.blocks.items():
+            assert_same_block(loaded["blocks"][key], block)
+        self.assert_parent_lookups_match_a_walk(round_trip(self.structure)["blocks"])
+
+    @ddt.data("dangling child", "child as a list", "type mismatch")
     def test_unusual_structures_round_trip_without_table_lookups(self, case):
         unit = self.blocks[BlockKey("vertical", "c0s0u0")]
         children = unit.fields["children"]
         if case == "dangling child":
             children.append(BlockKey("html", "deleted"))
-        elif case == "two parents":
-            self.blocks[BlockKey("vertical", "c0s0u1")].fields["children"].append(children[0])
-        elif case == "listed twice":
-            children.append(children[0])
         elif case == "child as a list":
             children[0] = list(children[0])
         else:
             unit.block_type = "problem"
         loaded = round_trip(self.structure)
-        assert not loaded["blocks"].tidy
+        # each kind of lookup is turned off only by what would make it wrong
+        assert loaded["blocks"].has_parent_index == (case == "type mismatch")
+        assert loaded["blocks"].has_type_index == (case != "type mismatch")
         for key, block in self.blocks.items():
             assert_same_block(loaded["blocks"][key], block)
             assert [type(child) for child in loaded["blocks"][key].fields.get("children", [])] == \

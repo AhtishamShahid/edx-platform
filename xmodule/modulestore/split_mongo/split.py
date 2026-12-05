@@ -1267,7 +1267,7 @@ class SplitMongoModuleStore(SplitBulkWriteMixin, ModuleStoreWriteBase):
 
         blocks = course.structure['blocks']
         block_type = qualifiers.get('block_type')
-        if isinstance(block_type, str) and isinstance(blocks, FlatBlocks) and blocks.tidy:
+        if isinstance(block_type, str) and isinstance(blocks, FlatBlocks) and blocks.has_type_index:
             candidates = ((block_id, blocks[block_id]) for block_id in blocks.keys_of_type(block_type))
         else:
             candidates = blocks.items()
@@ -1297,7 +1297,7 @@ class SplitMongoModuleStore(SplitBulkWriteMixin, ModuleStoreWriteBase):
         :return dict: a dictionary containing mapping of block_keys against their parents.
         """
         blocks = structure['blocks']
-        if isinstance(blocks, FlatBlocks) and blocks.tidy:
+        if isinstance(blocks, FlatBlocks) and blocks.has_parent_index:
             return blocks.parents_mapping()
 
         children_to_parents = defaultdict(list)
@@ -3102,9 +3102,8 @@ class SplitMongoModuleStore(SplitBulkWriteMixin, ModuleStoreWriteBase):
         the encoded format for parent
         """
         blocks = structure['blocks']
-        if isinstance(blocks, FlatBlocks) and blocks.tidy:
-            parent = blocks.parent_of(block_key)
-            return [] if parent is None else [parent]
+        if isinstance(blocks, FlatBlocks) and blocks.has_parent_index:
+            return blocks.parents_of(block_key)
 
         return [
             parent_block_key
