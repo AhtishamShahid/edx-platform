@@ -59,8 +59,8 @@ FORMAT_VERSION = 1
 CACHE_KEY_PREFIX = f"flat{FORMAT_VERSION}:"
 
 _MAGIC = b"SFS1"
-# magic, flags, n, table, perm, kids, nkids, parents, nparents, keys, meta, meta_len, payloads
-_HEADER = struct.Struct("<4s12I")
+# magic, flags, n, nmissing, table, perm, kids, nkids, parents, nparents, keys, meta, meta_len, payloads
+_HEADER = struct.Struct("<4s13I")
 _ROW = struct.Struct("<8I")
 _NONE = 0xFFFFFFFF
 # The first byte of a value names its codec. A pickle-format value is a zlib stream, which starts with 0x78.
@@ -207,6 +207,16 @@ def _key_bytes(key):
     return f"{key[0]}\0{key[1]}".encode()
 
 
+def _encoded_key(key):
+    """A key's bytes in ``keys``, or None if it isn't a BlockKey of two strings that the format can hold."""
+    if type(key) is not BlockKey or type(key.type) is not str or type(key.id) is not str or "\0" in key.type:
+        return None
+    try:
+        return _key_bytes(key)
+    except UnicodeEncodeError:  # a lone surrogate
+        return None
+
+
 def dumps(structure, codec=None):
     """
     Encode a split structure (``{"blocks": {BlockKey: BlockData}, ...}``) as a cache value.
@@ -224,21 +234,37 @@ def dumps(structure, codec=None):
     position = {}
     key_bytes = []
     for i, key in enumerate(keys):
-        if type(key) is not BlockKey or type(key.type) is not str or type(key.id) is not str or "\0" in key.type:
+        encoded = _encoded_key(key)
+        if encoded is None:
             raise FlatStructureUnsupported(f"unsupported block key {key!r}")
-        try:
-            key_bytes.append(_key_bytes(key))
-        except UnicodeEncodeError as error:
-            raise FlatStructureUnsupported(f"unsupported block key {key!r}") from error
+        key_bytes.append(encoded)
         position[key] = i
     n = len(keys)
 
     types_in_keys = all_children_in_kids = True
+    # One entry per row. Rows for missing children are added after the blocks' rows, as they're found.
     parent_lists = [[] for _ in range(n)]
+    row_flags = [0] * n
+    # One entry per block.
     kid_lists = []
-    row_flags = []
     payloads = []
     pickler = _Pickler()
+
+    def row_of(child):
+        """The row of a child: its block's, or a row of its own if the structure has no such block."""
+        if type(child) is not BlockKey or type(child.type) is not str or type(child.id) is not str:
+            return None
+        row = position.get(child)
+        if row is None:
+            encoded = _encoded_key(child)
+            if encoded is None:
+                return None
+            row = position[child] = len(key_bytes)
+            key_bytes.append(encoded)
+            parent_lists.append([])
+            row_flags.append(0)
+        return row
+
     for i, key in enumerate(keys):
         block = blocks[key]
         if type(block) is not BlockData:
@@ -248,14 +274,16 @@ def dumps(structure, codec=None):
         children = block.fields.get("children")
         kids = None
         if type(children) is list and children:
-            kids = [position.get(child, -1) if type(child) is BlockKey else -1 for child in children]
-            if -1 in kids:
-                kids = None  # dangling or unusual references: keep them in the payload, exactly as they are
+            kids = [row_of(child) for child in children]
+            if None in kids:
+                # Something in the list isn't a key. Keep the list in the payload, exactly as it is.
+                # A row that row_of() just added for a missing child of this list stays. It does no
+                # harm, because the parent index is now off for the whole structure.
+                kids = None
         if kids is None:
             if children:
                 all_children_in_kids = False
             kid_lists.append(())
-            row_flags.append(0)
             payloads.append(pickler.dumps(block))
         else:
             for kid in kids:
@@ -263,7 +291,7 @@ def dumps(structure, codec=None):
                 # that lists a child twice is in the child's list twice.
                 parent_lists[kid].append(i)
             kid_lists.append(kids)
-            row_flags.append(_CHILDREN_IN_KIDS)
+            row_flags[i] = _CHILDREN_IN_KIDS
             stripped = copy.copy(block)
             stripped.fields = {name: (None if name == "children" else value) for name, value in block.fields.items()}
             payloads.append(pickler.dumps(stripped))
@@ -283,8 +311,9 @@ def dumps(structure, codec=None):
             parent_slots.append(parents[0] if parents else _NONE)
     keys_blob = b"".join(key_bytes)
 
+    rows = len(key_bytes)
     table_off = _HEADER.size
-    perm_off = table_off + _ROW.size * n
+    perm_off = table_off + _ROW.size * rows
     kids_off = perm_off + 4 * n
     parents_off = kids_off + 4 * len(kids_flat)
     keys_off = parents_off + 4 * len(parents_flat)
@@ -294,7 +323,7 @@ def dumps(structure, codec=None):
     _HEADER.pack_into(
         buf, 0, _MAGIC,
         (_TYPES_IN_KEYS if types_in_keys else 0) | (_ALL_CHILDREN_IN_KIDS if all_children_in_kids else 0),
-        n, table_off, perm_off, kids_off, len(kids_flat), parents_off, len(parents_flat),
+        n, rows - n, table_off, perm_off, kids_off, len(kids_flat), parents_off, len(parents_flat),
         keys_off, meta_off, len(meta), payloads_off,
     )
     key_off, payload_off, kid_start = keys_off, payloads_off, 0
@@ -306,6 +335,11 @@ def dumps(structure, codec=None):
         key_off += len(key_bytes[i])
         payload_off += len(payloads[i])
         kid_start += len(kid_lists[i])
+    for i in range(n, rows):  # a missing child has a key and parents, and nothing else
+        _ROW.pack_into(
+            buf, table_off + _ROW.size * i, key_off, len(key_bytes[i]), 0, 0, 0, 0, parent_slots[i], row_flags[i],
+        )
+        key_off += len(key_bytes[i])
     struct.pack_into(f"<{n}I", buf, perm_off, *perm)
     struct.pack_into(f"<{len(kids_flat)}I", buf, kids_off, *kids_flat)
     struct.pack_into(f"<{len(parents_flat)}I", buf, parents_off, *parents_flat)
@@ -319,20 +353,23 @@ def dumps(structure, codec=None):
 class _Reader:
     """Read-only access to one decompressed buffer."""
 
-    __slots__ = ("raw", "view", "table", "perm", "kids", "parents", "n", "types_in_keys", "all_children_in_kids", "meta")
+    __slots__ = (
+        "raw", "view", "table", "perm", "kids", "parents", "n", "rows", "types_in_keys", "all_children_in_kids", "meta",
+    )
 
     def __init__(self, raw):
         if len(raw) < _HEADER.size:
             raise ValueError("not a flat structure")
-        (magic, flags, n, table_off, perm_off, kids_off, nkids, parents_off, nparents, _keys_off,
+        (magic, flags, n, nmissing, table_off, perm_off, kids_off, nkids, parents_off, nparents, _keys_off,
          meta_off, meta_len, _payloads_off) = _HEADER.unpack_from(raw, 0)
         if magic != _MAGIC:
             raise ValueError("not a flat structure")
         view = memoryview(raw)
-        self.raw, self.view, self.n = raw, view, n
+        rows = n + nmissing
+        self.raw, self.view, self.n, self.rows = raw, view, n, rows
         self.types_in_keys = bool(flags & _TYPES_IN_KEYS)
         self.all_children_in_kids = bool(flags & _ALL_CHILDREN_IN_KIDS)
-        self.table = view[table_off:table_off + _ROW.size * n].cast("I")
+        self.table = view[table_off:table_off + _ROW.size * rows].cast("I")
         self.perm = view[perm_off:perm_off + 4 * n].cast("I")
         self.kids = view[kids_off:kids_off + 4 * nkids].cast("I")
         self.parents = view[parents_off:parents_off + 4 * nparents].cast("I")
@@ -346,8 +383,11 @@ class _Reader:
         block_type, _, block_id = self.key_bytes(i).decode().partition("\0")
         return block_type, block_id
 
-    def find(self, key):
-        """The position of a (block_type, block_id) key, or -1."""
+    def find(self, key, or_missing=False):
+        """
+        The position of the block with a (block_type, block_id) key, or -1. With ``or_missing``,
+        the key of a missing child gives its row too.
+        """
         if not isinstance(key, tuple) or len(key) != 2 or type(key[0]) is not str or type(key[1]) is not str:
             return -1
         try:
@@ -358,6 +398,12 @@ class _Reader:
         i = bisect_left(range(self.n), wanted, key=lambda j: self.key_bytes(perm[j]))
         if i < self.n and self.key_bytes(perm[i]) == wanted:
             return perm[i]
+        if or_missing:
+            # Not sorted: a structure has few missing children, if any, and this is only reached
+            # for a key that isn't a block's.
+            for row in range(self.n, self.rows):
+                if self.key_bytes(row) == wanted:
+                    return row
         return -1
 
     def positions_of_type(self, block_type):
@@ -370,11 +416,17 @@ class _Reader:
         return sorted(perm[low:high])
 
     def parents_of(self, i):
-        """Positions of the blocks that list block i as a child, in their original order."""
+        """Positions of the blocks that list row i as a child, in their original order."""
         parent = self.table[8 * i + 6]
         if self.table[8 * i + 7] & _PARENTS_IN_LIST:
             return self.parents[parent + 1:parent + 1 + self.parents[parent]]
         return () if parent == _NONE else (parent,)
+
+    def positions_without_parents(self):
+        """Positions of the blocks that no block lists as a child, in their original order."""
+        # every block's parent column; a row with _PARENTS_IN_LIST holds an offset there, never _NONE
+        parent_column = self.table[6:8 * self.n:8].tolist()
+        return [i for i, parent in enumerate(parent_column) if parent == _NONE]
 
     def build(self, i, key_at):
         """A new BlockData for the block at position i."""
@@ -423,7 +475,7 @@ class FlatBlocks(MutableMapping):
     def __init__(self, reader):
         self._reader = reader
         self._built = {}
-        self._keys = [None] * reader.n
+        self._keys = [None] * reader.rows  # the keys of missing children too
         self._dict = None
 
     @property
@@ -532,11 +584,11 @@ class FlatBlocks(MutableMapping):
     # -- lookups that read the table instead of every block
     def parents_of(self, block_key):
         """
-        Every block that lists this one as a child, in the structure's order. A block of a DAG
-        has several. Empty if it has no parent or isn't in the structure.
+        Every block that lists this key as a child, in the structure's order. A block of a DAG
+        has several. The key can be a missing child's. Empty if no block lists it.
         """
         assert self.has_parent_index
-        i = self._reader.find(block_key)
+        i = self._reader.find(block_key, or_missing=True)
         if i < 0:
             return []
         parents = []
@@ -549,11 +601,12 @@ class FlatBlocks(MutableMapping):
 
     def last_parent_of(self, block_key):
         """
-        The last block, in the structure's order, that lists this one as a child, or None. For a
-        block with several parents, this is the one the runtime's _parent_map gives.
+        The last block, in the structure's order, that lists this key as a child, or None. For a
+        block with several parents, this is the one the runtime's _parent_map gives. The key can
+        be a missing child's.
         """
         assert self.has_parent_index
-        i = self._reader.find(block_key)
+        i = self._reader.find(block_key, or_missing=True)
         if i < 0:
             return None
         parents = self._reader.parents_of(i)
@@ -563,11 +616,19 @@ class FlatBlocks(MutableMapping):
         """{child: [parents]}, as SplitMongoModuleStore.build_block_key_to_parents_mapping returns."""
         assert self.has_parent_index
         mapping = defaultdict(list)
-        for i in range(self._reader.n):
+        for i in range(self._reader.rows):  # missing children too: the walk over every block has them
             parents = self._reader.parents_of(i)
             if len(parents):
                 mapping[self._key(i)] = [self._key(parent) for parent in parents]
         return mapping
+
+    def keys_without_parents(self):
+        """
+        Keys of the blocks that no block lists as a child, in the structure's order: the root,
+        standalone blocks (a static tab, say) and the top block of each orphaned subtree.
+        """
+        assert self.has_parent_index
+        return [self._key(i) for i in self._reader.positions_without_parents()]
 
     def keys_of_type(self, block_type):
         """Keys of every block of one type, in the structure's order."""

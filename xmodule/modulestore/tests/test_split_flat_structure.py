@@ -8,6 +8,7 @@ import pickle
 import random
 import zlib
 from collections import defaultdict
+from contextlib import contextmanager
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -95,6 +96,32 @@ def plain_parents(blocks):
         for child in block.fields.get("children", []):
             parents[child].append(key)
     return parents
+
+
+def add_block(blocks, block_type, block_id, children=()):
+    """Add a block to a structure's blocks, and return its key."""
+    key = BlockKey(block_type, block_id)
+    blocks[key] = BlockData(block_type=block_type, fields={"children": list(children)} if children else {})
+    return key
+
+
+@contextmanager
+def count_blocks_built():
+    """
+    Collects the position of every BlockData that a FlatBlocks builds inside the ``with`` block.
+
+    Building a block is what the format's table lookups are there to avoid: a read that builds
+    every block is slower in this format than in the pickle format.
+    """
+    real_build = flat_structure._Reader.build  # pylint: disable=protected-access
+    built = []
+
+    def build(reader, i, key_at):
+        built.append(i)
+        return real_build(reader, i, key_at)
+
+    with patch.object(flat_structure._Reader, "build", build):  # pylint: disable=protected-access
+        yield built
 
 
 @ddt.ddt
@@ -194,15 +221,21 @@ class TestFlatStructureFormat(TestCase):
             assert blocks.keys_of_type(block_type) == [key for key in self.blocks if key.type == block_type]
 
     def assert_parent_lookups_match_a_walk(self, blocks):
-        """The table's parent lookups give what split computes from a walk over every block."""
+        """
+        The table's parent lookups give what split computes from a walk over every block, for
+        every block and for every key that a block lists as a child, and they build no block.
+        """
         expected = plain_parents(self.blocks)
-        for key in self.blocks:
-            walked = [parent for parent, block in self.blocks.items() if key in block.fields.get("children", [])]
-            assert blocks.parents_of(key) == walked
-            assert blocks.last_parent_of(key) == (expected[key][-1] if key in expected else None)
-        assert blocks.parents_of(BlockKey("vertical", "missing")) == []
-        assert blocks.last_parent_of(BlockKey("vertical", "missing")) is None
-        assert dict(blocks.parents_mapping()) == dict(expected)
+        with count_blocks_built() as built:
+            for key in [*self.blocks, *expected]:
+                walked = [parent for parent, block in self.blocks.items() if key in block.fields.get("children", [])]
+                assert blocks.parents_of(key) == walked
+                assert blocks.last_parent_of(key) == (expected[key][-1] if key in expected else None)
+            assert blocks.parents_of(BlockKey("vertical", "never listed")) == []
+            assert blocks.last_parent_of(BlockKey("vertical", "never listed")) is None
+            assert dict(blocks.parents_mapping()) == dict(expected)
+            assert blocks.keys_without_parents() == [key for key in self.blocks if key not in expected]
+        assert not built
 
     @ddt.data(
         "two parents", "a shared subtree", "three parents", "listed twice", "a parent that is an orphan",
@@ -233,14 +266,72 @@ class TestFlatStructureFormat(TestCase):
             assert_same_block(loaded["blocks"][key], block)
         self.assert_parent_lookups_match_a_walk(round_trip(self.structure)["blocks"])
 
-    @ddt.data("dangling child", "child as a list", "type mismatch")
+    @ddt.data(
+        "standalone blocks", "an orphaned subtree", "an orphan that lists blocks of the tree",
+        "a missing child", "a missing child that two blocks list", "all of them",
+    )
+    def test_blocks_outside_the_tree_keep_their_table_lookups(self, case):
+        """
+        Old courses have blocks that the course tree doesn't reach, and children that no longer
+        exist. None of that may turn the table lookups off, or reads of those courses get slower
+        than they are in the pickle format.
+        """
+        tree_unit = self.blocks[BlockKey("vertical", "c1s1u1")]
+        tree_leaf = tree_unit.fields["children"][0]
+        if case in ("standalone blocks", "all of them"):
+            add_block(self.blocks, "about", "overview")
+            add_block(self.blocks, "course_info", "updates")
+            add_block(self.blocks, "static_tab", "syllabus")
+        if case in ("an orphaned subtree", "all of them"):
+            leaves = [add_block(self.blocks, "html", f"orphaned_leaf{i}") for i in range(2)]
+            add_block(self.blocks, "vertical", "orphaned_unit", leaves)
+        if case in ("an orphan that lists blocks of the tree", "all of them"):
+            # listed by the orphan before and after the tree lists them
+            add_block(self.blocks, "vertical", "orphaned_sharer", [tree_leaf, BlockKey("vertical", "c2s2u3")])
+            self.blocks[BlockKey("html", "orphan")].fields["children"] = [tree_leaf, BlockKey("sequential", "c0s1")]
+        if case in ("a missing child", "all of them"):
+            tree_unit.fields["children"].insert(1, BlockKey("problem", "deleted"))
+        if case in ("a missing child that two blocks list", "all of them"):
+            add_block(self.blocks, "vertical", "orphaned_with_missing", [BlockKey("html", "gone"), tree_leaf])
+            self.blocks[BlockKey("vertical", "c2s0u0")].fields["children"] += [
+                BlockKey("html", "gone"), BlockKey("html", "gone"),
+            ]
+
+        loaded = round_trip(self.structure)
+        blocks = loaded["blocks"]
+        assert blocks.has_parent_index
+        assert blocks.has_type_index
+        self.assert_parent_lookups_match_a_walk(blocks)
+        with count_blocks_built() as built:
+            for block_type in {key.type for key in self.blocks}:
+                assert blocks.keys_of_type(block_type) == [key for key in self.blocks if key.type == block_type]
+        assert not built
+        # a missing child is in the lookups, and still isn't a block
+        assert len(blocks) == len(self.blocks)
+        assert list(blocks) == list(self.blocks)
+        for missing in set(plain_parents(self.blocks)) - set(self.blocks):
+            assert missing not in blocks
+            assert blocks.get(missing) is None
+            assert missing not in blocks.keys_of_type(missing.type)
+        for key, block in self.blocks.items():
+            assert_same_block(blocks[key], block)
+        assert copy.deepcopy(loaded) == self.structure
+
+    @ddt.data(
+        "children as a tuple", "child as a list", "a child that can't be a key",
+        "a missing child before one that isn't a key", "type mismatch",
+    )
     def test_unusual_structures_round_trip_without_table_lookups(self, case):
         unit = self.blocks[BlockKey("vertical", "c0s0u0")]
         children = unit.fields["children"]
-        if case == "dangling child":
-            children.append(BlockKey("html", "deleted"))
+        if case == "children as a tuple":
+            unit.fields["children"] = tuple(children)
         elif case == "child as a list":
             children[0] = list(children[0])
+        elif case == "a child that can't be a key":
+            children.append(BlockKey("html", 5))
+        elif case == "a missing child before one that isn't a key":
+            children.extend([BlockKey("html", "deleted"), ["html", "a list"]])
         else:
             unit.block_type = "problem"
         loaded = round_trip(self.structure)
@@ -385,6 +476,132 @@ class TestFlatStructureCache(CacheIsolationMixin, split_tests.SplitModuleTest):
     def test_set_without_a_structure(self):
         CourseStructureCache().set("key", b"\x00" * 100)
         assert not flat_structure.is_flat_value(self.cache.get(f"{flat_structure.CACHE_KEY_PREFIX}key"))
+
+
+class TestFlatStructureOutsideTheTree(CacheIsolationMixin, split_tests.SplitModuleTest):
+    """
+    A course with blocks outside its tree reads the same from the flat format as from the pickle
+    format, and the reads that ask about parents and orphans don't build the course's blocks.
+    """
+
+    ENABLED_CACHES = ["default"]
+
+    def setUp(self):
+        super().setUp()
+        get_cache = patch("xmodule.modulestore.split_mongo.mongo_connection.get_cache", return_value=caches["default"])
+        get_cache.start()
+        self.addCleanup(get_cache.stop)
+        self.course_key = self.build_course()
+
+    def build_course(self):
+        """
+        course > ch0 > seq0 > unit0 > leaf00 leaf01 leaf02
+               > ch1 > seq1 > unit1 > leaf10 leaf11 leaf12
+        and, outside that tree:
+            a static tab, an about block and a course_info block (standalone: they never have a parent)
+            orphan_unit > orphan_leaf     an orphaned subtree
+            orphan_unit > leaf01          an orphan that still lists a block of the tree
+            unit1, orphan_unit > "gone"   a child that isn't in the structure
+        """
+        store = modulestore()
+        store.create_course("org", "outside", "run", self.user_id, split_tests.BRANCH_NAME_DRAFT)
+        course_key = split_tests.CourseLocator("org", "outside", "run", branch=split_tests.BRANCH_NAME_DRAFT)
+
+        def usage(block_type, block_id):
+            return course_key.make_usage_key(block_type, block_id)
+
+        def child(parent, block_type, block_id):
+            store.create_child(self.user_id, parent, block_type, block_id=block_id, fields={"display_name": block_id})
+            return usage(block_type, block_id)
+
+        def add_children(parent, new_children):
+            block = store.get_item(parent)
+            block.children = block.children + new_children
+            store.update_item(block, self.user_id)
+
+        for i in range(2):
+            chapter = child(usage("course", "course"), "chapter", f"ch{i}")
+            sequential = child(chapter, "sequential", f"seq{i}")
+            unit = child(sequential, "vertical", f"unit{i}")
+            for j in range(3):
+                child(unit, "problem" if j else "html", f"leaf{i}{j}")
+        for block_type, block_id in (("static_tab", "syllabus"), ("about", "overview"), ("course_info", "updates")):
+            store.create_item(self.user_id, course_key, block_type, block_id=block_id)
+        store.create_item(self.user_id, course_key, "vertical", block_id="orphan_unit")
+        child(usage("vertical", "orphan_unit"), "html", "orphan_leaf")
+        add_children(usage("vertical", "orphan_unit"), [usage("problem", "leaf01"), usage("html", "gone")])
+        add_children(usage("vertical", "unit1"), [usage("html", "gone")])
+        return course_key
+
+    def cached_blocks(self):
+        """The structure's blocks, as a second read gets them from the cache."""
+        modulestore()._lookup_course(self.course_key)  # pylint: disable=protected-access
+        return modulestore()._lookup_course(self.course_key).structure["blocks"]  # pylint: disable=protected-access
+
+    def collect(self):
+        """Everything that the read paths with a table lookup return for this course."""
+        store = modulestore()
+        keys = [self.course_key.make_usage_key(key.type, key.id) for key in self.cached_blocks()]
+        keys.append(self.course_key.make_usage_key("html", "gone"))
+        results = {}
+        for key in keys:
+            parent = store.get_parent_location(key)
+            results["get_parent_location", key.block_id] = parent and parent.block_id
+            if key.block_id != "gone":
+                block = store.get_item(key)
+                results["block.parent", key.block_id] = block.parent and block.parent.block_id
+        for block_type in sorted({key.block_type for key in keys}):
+            for include_orphans in (True, False):
+                items = store.get_items(
+                    self.course_key, qualifiers={"category": block_type}, include_orphans=include_orphans,
+                )
+                results["get_items", block_type, include_orphans] = [item.location.block_id for item in items]
+        results["get_orphans"] = sorted(orphan.block_id for orphan in store.get_orphans(self.course_key))
+        return results
+
+    def test_reads_match_the_pickle_format(self):
+        with override_settings(SPLIT_MONGO_FLAT_STRUCTURE_CACHE=False):
+            assert not isinstance(self.cached_blocks(), FlatBlocks)
+            from_pickle = self.collect()
+        with override_settings(SPLIT_MONGO_FLAT_STRUCTURE_CACHE=True):
+            assert isinstance(self.cached_blocks(), FlatBlocks)
+            from_flat = self.collect()
+        assert from_flat == from_pickle
+
+        # the course has what the docstring of build_course says, and today's rules for it held
+        assert from_pickle["get_orphans"] == ["orphan_unit"]
+        assert from_pickle["get_parent_location", "orphan_leaf"] is None  # its parent has no path to the root
+        assert from_pickle["block.parent", "orphan_leaf"] == "orphan_unit"
+        assert from_pickle["get_parent_location", "leaf01"] == "unit0"  # the orphaned parent isn't counted
+        assert from_pickle["get_parent_location", "gone"] == "unit1"
+        assert from_pickle["get_parent_location", "syllabus"] is None
+        assert from_pickle["get_items", "static_tab", False] == ["syllabus"]
+        assert from_pickle["get_items", "html", True] == ["leaf00", "leaf10", "orphan_leaf"]
+        assert from_pickle["get_items", "html", False] == ["leaf00", "leaf10"]
+
+    @override_settings(SPLIT_MONGO_FLAT_STRUCTURE_CACHE=True)
+    def test_parent_and_orphan_reads_dont_build_the_course(self):
+        store = modulestore()
+        blocks = self.cached_blocks()
+        assert blocks.has_parent_index
+        assert blocks.has_type_index
+        without_parents = blocks.keys_without_parents()
+        assert {key.id for key in without_parents} == {"course", "syllabus", "overview", "updates", "orphan_unit"}
+
+        for block_id in ("leaf01", "leaf12", "orphan_leaf", "orphan_unit", "syllabus", "gone"):
+            with count_blocks_built() as built:
+                store.get_parent_location(self.course_key.make_usage_key("html", block_id))
+            assert not built, block_id
+
+        with count_blocks_built() as built:
+            store.get_orphans(self.course_key)
+        # only the blocks that could be orphans, to read their block_type
+        assert len(built) == len(without_parents)
+
+        with count_blocks_built() as built:
+            tabs = store.get_items(self.course_key, qualifiers={"category": "static_tab"}, include_orphans=False)
+        assert [tab.location.block_id for tab in tabs] == ["syllabus"]
+        assert len(built) == 1  # the tab itself
 
 
 class FlatStructureCacheMixin(CacheIsolationMixin):
