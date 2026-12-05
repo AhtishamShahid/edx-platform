@@ -1,32 +1,142 @@
 """
 A course-structure cache format that the garbage collector doesn't have to scan.
 
+Why
+===
 ``CourseStructureCache`` normally stores ``zlib(pickle(structure))``, so every cache hit rebuilds
 the whole structure as Python objects: about a dozen objects tracked by the cyclic garbage
 collector per block, even when the request then reads only a few blocks. This module stores the
-same structure as one bytes buffer instead:
+same structure as one bytes buffer instead. A block's ``BlockData`` is built only when something
+reads that block, and the questions split asks all the time ("what is this block's parent?",
+"which blocks are chapters?") are answered from a table of integers in the buffer, without
+building any block.
 
-    header    magic, flags, block count and the offset of each section
-    table     8 x uint32 per block: key offset and length, payload offset and length,
-              first child and child count (in ``kids``), parent, flags
-    perm      block positions sorted by key, for binary-search lookups
-    kids      every block's children, as block positions
-    parents   for each block that more than one parent lists (a DAG): how many, then their
-              positions. Its ``parent`` in the table is the offset of that list. A tree has none.
-    keys      b"<type>\\0<id>" for every block
+There is a price. Building blocks one at a time costs more than unpickling them all at once, so
+a read that builds every block is slower here than in the pickle format. The format only pays
+off while the common reads stay on the table. "Lookups that don't build blocks" below says
+which reads those are and what turns them off.
+
+How it's used
+=============
+With ``SPLIT_MONGO_FLAT_STRUCTURE_CACHE`` on, ``CourseStructureCache`` (mongo_connection.py) calls
+``dumps()`` when it caches a structure and ``loads()`` on a cache hit. ``loads()`` decompresses the
+buffer and returns the structure with ``blocks`` set to a :class:`FlatBlocks`, which stands in
+for the ``{BlockKey: BlockData}`` dict:
+
+* Reading a block builds its ``BlockData`` the first time and then keeps it, so a change made to
+  a block that was read (``cache_items`` makes one) is still there on the next read, as with a
+  plain dict.
+* Blocks keep the order of the original dict.
+* The first write turns the mapping into a plain dict. A deep copy of it (``version_structure``
+  makes one before any edit) is a plain dict, and so is a copy or a pickle of it.
+
+Code that only knows dicts keeps working. The code that knows about ``FlatBlocks`` is in split.py
+and runtime.py, where the lookups below are used. Each of those places first checks that the
+lookup is available, and otherwise runs the loop over every block that it runs for a dict.
+
+The value
+=========
+The first byte names the codec (zstd, zlib or none). The rest is the buffer, compressed. Every
+number in the buffer is a little-endian uint32. A block's *position* is its row in the table.
+
+    header    magic, flags, number of blocks, number of missing children, then where each
+              section below starts (and for some, how long it is)
+    table     one row of 8 numbers per block, in the order of the ``blocks`` dict:
+                  0, 1  offset and length of its key in ``keys``
+                  2, 3  offset and length of its payload
+                  4, 5  offset in ``kids`` of its first child, and its number of children
+                  6     parent: the position of the block that lists it as a child, or
+                        0xFFFFFFFF for none, or an offset in ``parents`` (see row flags)
+                  7     row flags
+              After the blocks' rows comes one row per missing child (see "Blocks outside the
+              course tree"). It has a key and a parent, and zeros in the other columns.
+    perm      the blocks' positions sorted by key, for binary search by key and by type
+    kids      every block's children, as positions
+    parents   for each row that more than one block lists as a child: how many, then those
+              blocks' positions. A tree has none.
+    keys      b"<type>\\0<id>" for every row
     meta      the structure without its blocks, pickled
-    payloads  one pickle per ``BlockData``, whose children are kept in ``kids`` instead
+    payloads  one pickle per ``BlockData``, with None in place of its children
 
-Blocks keep the order of the original ``blocks`` dict. ``loads()`` decompresses the buffer and
-returns the structure with ``blocks`` set to a :class:`FlatBlocks` mapping. The mapping builds a
-block's ``BlockData`` the first time it's read and then keeps it, so a change made to a block that
-was read (``cache_items`` makes one) is still there on the next read, as with a plain dict.
-Writing to the mapping turns it into a plain dict, and deep-copying it (as ``version_structure``
-does) returns one.
+``children`` and ``kids`` are the same thing in two forms, and the code keeps the two words apart:
 
-Payloads use a compact pickle: ``BlockData``, ``EditInfo``, ``ObjectId`` and UTC datetimes are
-written as calls to the short constructors below instead of repeating class paths and attribute
-names in every block.
+* ``children`` is split's data: the list of ``BlockKey`` in a block's ``fields["children"]``.
+* ``kids`` is this format's encoding of it: the same children as positions, every block's list
+  end to end in one section. Columns 4 and 5 of a block's row say which slice is its own.
+
+``dumps()`` turns each block's ``children`` into ``kids`` and leaves None under ``"children"`` in the
+payload, so that the field keeps its place in ``fields``. Building a block turns its slice of
+``kids`` back into a list of keys. The ``parent`` column and the ``parents`` section are computed
+from ``kids`` in ``dumps()``, and they are what lets a parent be looked up without building a block.
+
+Lookups that don't build blocks
+===============================
+    FlatBlocks method      what uses it                                               index
+    last_parent_of         runtime.py, for a loaded block's parent                    parent
+    parents_of             split.py _get_parents_from_structure, which is behind
+                           get_parent_location and has_path_to_root                   parent
+    parents_mapping        split.py build_block_key_to_parents_mapping, which
+                           get_items uses to leave orphans out                        parent
+    keys_without_parents   split.py get_orphans                                       parent
+    keys_of_type           split.py get_items with a category                         type
+
+Each index is a header flag that ``dumps()`` sets, and ``FlatBlocks`` reports them as
+``has_parent_index`` and ``has_type_index``:
+
+* The parent index is there when every block's children are in ``kids``. A block's ``children``
+  stays in its payload only when it isn't a list of ``BlockKey`` made of two strings.
+* The type index is there when the type in every block's key is its ``block_type``.
+
+``structure_from_mongo`` builds every key and every list of children in those forms, so a
+structure that was read from Mongo is expected to have both indexes. A structure that lacks one
+still round-trips exactly, and the lookups that need the missing index run the loop over every
+block.
+Both indexes are gone once the mapping has turned into a dict.
+
+Blocks outside the course tree
+==============================
+A structure isn't always one tree under its root, and old courses in particular have all of
+the following. None of them may cost a structure its indexes, because then every read of it
+would be slower than in the pickle format. test_split_flat_structure.py has a test for each.
+
+* Standalone blocks: static tabs, and the ``about`` and ``course_info`` blocks. No block lists
+  them as a child, so their ``parent`` is 0xFFFFFFFF.
+* Orphans: blocks that were taken out of the tree and never deleted, with any subtree they
+  had. The top of an orphaned subtree has no parent either. ``get_orphans`` gets these blocks
+  and the standalone ones from ``keys_without_parents``, and tells them apart by block type.
+* Several parents (a DAG): an orphan often still lists a block that the tree lists too. Such
+  a block has the row flag ``_PARENTS_IN_LIST``, and its ``parent`` is the offset of its list in
+  ``parents``. The list is in the structure's order and has one entry for each time the block
+  is listed, because split's callers disagree about which parent counts: the runtime takes
+  the last one, and ``get_parent_location`` takes the alphabetically least that has a path to
+  the root.
+* Missing children: a block can list a child that isn't in the structure (the
+  ``fix_not_found`` management command removes these). A missing child gets a row of its own
+  after the blocks' rows, so that it can be in ``kids`` and have parents like any other child.
+  It is not a block: ``perm`` leaves it out, so the mapping doesn't contain it, iterate over it
+  or count it.
+
+Payloads
+========
+A payload is a pickle of one ``BlockData``. It's written with a private ``dispatch_table`` that
+stores ``BlockData``, ``EditInfo``, ``ObjectId`` and UTC datetimes as calls to four one-letter
+constructors (``B``, ``E``, ``O`` and ``D``) instead of as class paths and attribute names. The
+comment above those functions explains the names.
+
+Changing the format
+===================
+Cached values outlive a deploy, and during one the old and the new code read the same cache.
+All of this is part of the stored format:
+
+* the header and row layouts, the flags and the codec tags
+* the names ``B``, ``E``, ``O`` and ``D``, and this module's import path
+* the order of ``_BLOCK_ATTRS`` and ``_EDIT_INFO_ATTRS``
+
+A change to any of them needs a new ``FORMAT_VERSION``, which changes the cache key so that
+neither release reads the other's values. Nothing else protects against it. A payload is only
+unpickled when its block is read, which is after ``CourseStructureCache.get`` has returned, so
+a payload that the running code can't rebuild raises in the middle of a request. It isn't
+treated as a cache miss.
 """
 import copy
 import copyreg
@@ -68,14 +178,15 @@ _TAG_NONE, _TAG_ZLIB, _TAG_ZSTD = 0xF0, 0xF1, 0xF2
 _CODEC_TAGS = {"none": _TAG_NONE, "zlib": _TAG_ZLIB, "zstd": _TAG_ZSTD}
 DEFAULT_CODEC = "zstd" if zstandard else "zlib"
 
-# Header flags. Each one lets a kind of lookup read the table instead of every block.
-# Every key's type matches its block's block_type, so blocks of one type can be found by key.
+# Header flags. Each one is an index: it lets a kind of lookup read the table instead of every
+# block. See "Lookups that don't build blocks" in the module docstring.
+# The type index: every key's type matches its block's block_type, so blocks of one type can be found by key.
 _TYPES_IN_KEYS = 1
-# Every block's children are in ``kids``, so ``parents`` has every parent of every block.
+# The parent index: every block's children are in ``kids``, so the table has every parent of every child.
 _ALL_CHILDREN_IN_KIDS = 2
 # Row flag: the block's children are in ``kids``; its payload has None in their place.
 _CHILDREN_IN_KIDS = 1
-# Row flag: more than one parent lists the block; its ``parent`` is the offset of its list in ``parents``.
+# Row flag: more than one block lists this row as a child; its ``parent`` is the offset of its list in ``parents``.
 _PARENTS_IN_LIST = 2
 
 SUPPORTED_PLATFORM = sys.byteorder == "little" and struct.calcsize("I") == 4
@@ -86,6 +197,31 @@ class FlatStructureUnsupported(ValueError):
 
 
 # ------------------------------------------------------------------ compact pickle
+# Every block's payload is a pickle of its own, so that one block can be built without the
+# others. That also means nothing is shared between payloads: whatever pickle writes to describe
+# a BlockData, it writes again in every block. Left alone, it writes the class path and every
+# attribute name of the BlockData and of its EditInfo, and the class path of each ObjectId and
+# datetime inside them. In a small block that is most of the bytes.
+#
+# So the _reduce_* functions below (which _DISPATCH hands to the pickler) store those four
+# types as a call to a constructor with positional arguments: "call B with these seven values".
+#
+#     B  BlockData      E  EditInfo      O  ObjectId      D  datetime in UTC, as pymongo returns it
+#
+# No code calls B, E, O or D. pickle.loads does, when a payload is read: the payload names this
+# module and the function, and pickle imports the one and looks up the other.
+#
+# The names are one letter because each of them is spelled out once in every payload.
+# Descriptive names would add tens of bytes to every block. Compression hides nearly all of
+# that in the cached value, but not in the decompressed buffer, which every cache hit has to
+# produce and then keep in memory.
+#
+# The names, this module's path and the order of the two tuples below are part of the stored
+# format. Read "Changing the format" in the module docstring before changing any of them.
+#
+# A block whose attributes aren't exactly the ones below (some code set an extra one, say) is
+# pickled the ordinary way, and so is a datetime that isn't in bson's UTC. That is still
+# correct, only bigger.
 _BLOCK_ATTRS = ("definition_loaded", "fields", "block_type", "definition", "defaults", "asides", "edit_info")
 _EDIT_INFO_ATTRS = (
     "previous_version", "update_version", "source_version", "edited_on", "edited_by",
@@ -95,14 +231,14 @@ _ZERO = timedelta(0)
 
 
 def B(*state):  # pylint: disable=invalid-name
-    """Rebuild a BlockData from its attribute values."""
+    """Rebuild a BlockData from its attribute values, which are in the order of _BLOCK_ATTRS."""
     block = BlockData.__new__(BlockData)
     block.__dict__.update(zip(_BLOCK_ATTRS, state, strict=True))
     return block
 
 
 def E(*state):  # pylint: disable=invalid-name
-    """Rebuild an EditInfo from its attribute values."""
+    """Rebuild an EditInfo from its attribute values, which are in the order of _EDIT_INFO_ATTRS."""
     edit_info = EditInfo.__new__(EditInfo)
     edit_info.__dict__.update(zip(_EDIT_INFO_ATTRS, state, strict=True))
     return edit_info
@@ -468,6 +604,9 @@ class FlatBlocks(MutableMapping):
 
     Each block is built the first time it's read, then kept. The first write turns the mapping
     into a plain dict, so it behaves exactly like the dict that the pickle format gives.
+
+    The methods at the end answer questions about parents and types from the table, without
+    building a block. Check has_parent_index or has_type_index before calling one.
     """
 
     __slots__ = ("_reader", "_built", "_keys", "_dict")
