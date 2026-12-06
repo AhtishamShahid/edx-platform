@@ -96,9 +96,9 @@ class SplitModuleStoreRuntime(ModuleStoreRuntime, EditInfoRuntimeMixin):  # pyli
         The BlockKey of the block's parent, or None.
         """
         blocks = self.course_entry.structure['blocks']
-        if isinstance(blocks, FlatBlocks) and blocks.tidy:
+        if isinstance(blocks, FlatBlocks) and blocks.has_parent_index:
             # read the parent from the flat structure instead of building every block for _parent_map
-            return blocks.parent_of(block_key)
+            return blocks.last_parent_of(block_key)
         return self._parent_map.get(block_key)
 
     def _load_item(self, usage_key, course_entry_override=None, **kwargs):

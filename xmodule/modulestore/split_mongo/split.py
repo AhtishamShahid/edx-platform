@@ -1267,7 +1267,7 @@ class SplitMongoModuleStore(SplitBulkWriteMixin, ModuleStoreWriteBase):
 
         blocks = course.structure['blocks']
         block_type = qualifiers.get('block_type')
-        if isinstance(block_type, str) and isinstance(blocks, FlatBlocks) and blocks.tidy:
+        if isinstance(block_type, str) and isinstance(blocks, FlatBlocks) and blocks.has_type_index:
             candidates = ((block_id, blocks[block_id]) for block_id in blocks.keys_of_type(block_type))
         else:
             candidates = blocks.items()
@@ -1297,7 +1297,7 @@ class SplitMongoModuleStore(SplitBulkWriteMixin, ModuleStoreWriteBase):
         :return dict: a dictionary containing mapping of block_keys against their parents.
         """
         blocks = structure['blocks']
-        if isinstance(blocks, FlatBlocks) and blocks.tidy:
+        if isinstance(blocks, FlatBlocks) and blocks.has_parent_index:
             return blocks.parents_mapping()
 
         children_to_parents = defaultdict(list)
@@ -1390,13 +1390,22 @@ class SplitMongoModuleStore(SplitBulkWriteMixin, ModuleStoreWriteBase):
 
         detached_categories = [name for name, __ in XBlock.load_tagged_classes("detached")]
         course = self._lookup_course(course_key)
-        items = set(course.structure['blocks'].keys())
-        items.remove(course.structure['root'])
         blocks = course.structure['blocks']
-        for block_id, block_data in blocks.items():
-            items.difference_update(BlockKey(*child) for child in block_data.fields.get('children', []))
-            if block_data.block_type in detached_categories:
-                items.discard(block_id)
+        if isinstance(blocks, FlatBlocks) and blocks.has_parent_index:
+            # An orphan is a block that no block lists as a child. The flat structure knows which
+            # those are, so only they are built (for their block_type) instead of every block.
+            items = {
+                block_id for block_id in blocks.keys_without_parents()
+                if blocks[block_id].block_type not in detached_categories
+            }
+            items.discard(course.structure['root'])
+        else:
+            items = set(blocks.keys())
+            items.remove(course.structure['root'])
+            for block_id, block_data in blocks.items():
+                items.difference_update(BlockKey(*child) for child in block_data.fields.get('children', []))
+                if block_data.block_type in detached_categories:
+                    items.discard(block_id)
         return [
             course_key.make_usage_key(block_type=block_id.type, block_id=block_id.id)
             for block_id in items
@@ -3102,9 +3111,8 @@ class SplitMongoModuleStore(SplitBulkWriteMixin, ModuleStoreWriteBase):
         the encoded format for parent
         """
         blocks = structure['blocks']
-        if isinstance(blocks, FlatBlocks) and blocks.tidy:
-            parent = blocks.parent_of(block_key)
-            return [] if parent is None else [parent]
+        if isinstance(blocks, FlatBlocks) and blocks.has_parent_index:
+            return blocks.parents_of(block_key)
 
         return [
             parent_block_key

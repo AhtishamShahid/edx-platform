@@ -1919,8 +1919,11 @@ MODULESTORE_FIELD_OVERRIDE_PROVIDERS = ()
 #   scan. Flat values are stored under their own cache keys, so LMS and Studio can turn this on
 #   separately and in either order. Installing the optional ``zstandard`` package makes the values
 #   smaller and faster to read; without it they're compressed with zlib.
-# .. toggle_use_cases: open_edx
+#   Rollout plan: False by default in the Willow release, True by default in the Xylon release,
+#   and removed in the Yucca release.
+# .. toggle_use_cases: temporary
 # .. toggle_creation_date: 2026-12-02
+# .. toggle_target_removal_date: 2027-12-05
 SPLIT_MONGO_FLAT_STRUCTURE_CACHE = False
 
 ############################# Micro-frontends ##############################
